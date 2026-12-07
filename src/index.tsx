@@ -1,5 +1,5 @@
 import {
-  ButtonItem,
+  DialogButton,
   DropdownItem,
   Field,
   Focusable,
@@ -122,6 +122,43 @@ function useDebounced<A extends unknown[]>(fn: (...a: A) => void, ms: number) {
   };
 }
 
+// Row of plain DialogButtons. ButtonItem (a Field wrapping a button) draws its
+// focus highlight for the whole field, so in a wrapped flex row it appeared
+// off-centre around each button (reported in the Decky PR testing).
+function ButtonRow<T>({
+  items,
+  label,
+  selected,
+  onClick,
+}: {
+  items: readonly T[];
+  label: (item: T) => string;
+  selected?: (item: T) => boolean;
+  onClick: (item: T) => void;
+}) {
+  return (
+    <Focusable
+      flow-children="horizontal"
+      style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "4px 0" }}
+    >
+      {items.map((item) => (
+        <DialogButton
+          key={label(item)}
+          onClick={() => onClick(item)}
+          style={{
+            flex: "1 0 28%",
+            minWidth: 0,
+            padding: "6px 4px",
+            fontWeight: selected?.(item) ? "bold" : undefined,
+          }}
+        >
+          {label(item)}
+        </DialogButton>
+      ))}
+    </Focusable>
+  );
+}
+
 function Swatch({ color }: { color: Rgb }) {
   const css = `rgb(${color.map((c) => Math.round(c * 2.55)).join(",")})`;
   return (
@@ -137,9 +174,49 @@ function Swatch({ color }: { color: Rgb }) {
   );
 }
 
+// LED config kept outside the component. Opening a dropdown (its menu is a
+// modal in the main Steam window) unmounts and remounts the plugin panel; the
+// new instance used to read the LED state from the backend before the
+// debounced write had landed, so it showed the previous effect and every
+// later slider move sent that stale effect back (picking Breathe after
+// Rainbow, then touching brightness/speed, reverted the sticks to Rainbow).
+let ledCache: LedCfg | null = null;
+let ledEditAt = 0;
+let ledTimer: number | undefined;
+const LED_SETTLE_MS = 3000;
+// The dropdown's onChange may run in the instance that opened the menu, which
+// is already unmounted; mounted panels subscribe so they redraw anyway.
+const ledSubs = new Set<(cfg: LedCfg) => void>();
+function setLedShared(cfg: LedCfg) {
+  ledCache = cfg;
+  ledSubs.forEach((f) => f(cfg));
+}
+
+function ledFromState(st: State): LedCfg {
+  return {
+    enabled: !!st.led.enabled,
+    effect: st.led.effect ?? "monocolor",
+    color: (st.led.color as Rgb) ?? [0, 60, 100],
+    brightness: st.led.brightness ?? 80,
+    speed: st.led.speed ?? 50,
+  };
+}
+
 function Content() {
   const [s, setS] = useState<State | null>(null);
-  const [led, setLedLocal] = useState<LedCfg | null>(null);
+  const [led, setLedState] = useState<LedCfg | null>(ledCache);
+  useEffect(() => {
+    ledSubs.add(setLedState);
+    return () => {
+      ledSubs.delete(setLedState);
+    };
+  }, []);
+  // Backend state is authoritative only when no local LED edit is in flight.
+  const syncLed = (st: State) => {
+    if (!st.led.available) return;
+    if (ledCache && Date.now() - ledEditAt < LED_SETTLE_MS) setLedState(ledCache);
+    else setLedShared(ledFromState(st));
+  };
   const [category, setCategory] = useState<Category>(initialCategory);
 
   const selectCategory = (id: string) => {
@@ -156,20 +233,16 @@ function Content() {
     const st = await getState();
     setS(st);
     setSens(st.settings.touchpad?.sensitivity ?? 1);
-    if (st.led.available) {
-      setLedLocal({
-        enabled: !!st.led.enabled,
-        effect: st.led.effect ?? "monocolor",
-        color: (st.led.color as Rgb) ?? [0, 60, 100],
-        brightness: st.led.brightness ?? 80,
-        speed: st.led.speed ?? 50,
-      });
-    }
+    syncLed(st);
   };
 
   useEffect(() => {
     refresh();
-    const id = window.setInterval(async () => setS(await getState()), 5000);
+    const id = window.setInterval(async () => {
+      const st = await getState();
+      setS(st);
+      syncLed(st);
+    }, 5000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -178,15 +251,20 @@ function Content() {
     setS(await setTouchpad(true, "relative", true, v));
   }, 300);
 
-  const pushLed = useDebounced(async (cfg: LedCfg) => {
-    setS(await setLed(cfg.enabled, cfg.effect, cfg.color, cfg.brightness, cfg.speed));
-  }, 250);
-
-  const updateLed = (patch: Partial<LedCfg>) => {
-    if (!led) return;
-    const next = { ...led, ...patch };
-    setLedLocal(next);
-    pushLed(next);
+  // Sliders are debounced; toggles, the effect and presets are sent at once
+  // (the module-level timer also cancels a slider write still pending).
+  const updateLed = (patch: Partial<LedCfg>, immediate = false) => {
+    if (!ledCache) return;
+    const next = { ...ledCache, ...patch };
+    ledEditAt = Date.now();
+    setLedShared(next);
+    window.clearTimeout(ledTimer);
+    ledTimer = window.setTimeout(
+      async () => {
+        setS(await setLed(next.enabled, next.effect, next.color, next.brightness, next.speed));
+      },
+      immediate ? 0 : 250,
+    );
   };
 
   if (!s) {
@@ -208,21 +286,12 @@ function Content() {
     <>
       <PanelSection>
         <PanelSectionRow>
-          <Focusable
-            flow-children="horizontal"
-            style={{ display: "flex", flexWrap: "wrap", gap: 4 }}
-          >
-            {CATEGORIES.map((c) => (
-              <ButtonItem
-                key={c.id}
-                layout="inline"
-                bottomSeparator="none"
-                onClick={() => selectCategory(c.id)}
-              >
-                {category === c.id ? `● ${t(c.label)}` : t(c.label)}
-              </ButtonItem>
-            ))}
-          </Focusable>
+          <ButtonRow
+            items={CATEGORIES}
+            label={(c) => (category === c.id ? `● ${t(c.label)}` : t(c.label))}
+            selected={(c) => category === c.id}
+            onClick={(c) => selectCategory(c.id)}
+          />
         </PanelSectionRow>
       </PanelSection>
 
@@ -293,7 +362,7 @@ function Content() {
               <ToggleField
                 label={t("ledsOn")}
                 checked={led.enabled}
-                onChange={(on) => updateLed({ enabled: on })}
+                onChange={(on) => updateLed({ enabled: on }, true)}
               />
             </PanelSectionRow>
             {led.enabled && (
@@ -306,7 +375,7 @@ function Content() {
                       label: EFFECT_LABEL[e]?.() ?? e,
                     }))}
                     selectedOption={led.effect}
-                    onChange={(o) => updateLed({ effect: o.data })}
+                    onChange={(o) => updateLed({ effect: o.data }, true)}
                   />
                 </PanelSectionRow>
                 <PanelSectionRow>
@@ -315,21 +384,11 @@ function Content() {
                   </Field>
                 </PanelSectionRow>
                 <PanelSectionRow>
-                  <Focusable
-                    flow-children="horizontal"
-                    style={{ display: "flex", flexWrap: "wrap", gap: 4 }}
-                  >
-                    {PRESETS.map((p) => (
-                      <ButtonItem
-                        key={p.name}
-                        layout="inline"
-                        bottomSeparator="none"
-                        onClick={() => updateLed({ color: p.color })}
-                      >
-                        {p.name}
-                      </ButtonItem>
-                    ))}
-                  </Focusable>
+                  <ButtonRow
+                    items={PRESETS}
+                    label={(p) => p.name}
+                    onClick={(p) => updateLed({ color: p.color }, true)}
+                  />
                 </PanelSectionRow>
                 {(["red", "green", "blue"] as const).map((ch, i) => (
                   <PanelSectionRow key={ch}>
@@ -341,7 +400,7 @@ function Content() {
                       step={1}
                       showValue
                       onChange={(v) => {
-                        const c = [...led.color] as Rgb;
+                        const c = [...(ledCache ?? led).color] as Rgb;
                         c[i] = v;
                         updateLed({ color: c });
                       }}
